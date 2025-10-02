@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>2-Player Arena Shooter</title>
+<style>
+  body { margin:0; background: #222; color:#eee; font-family: monospace; }
+  canvas { display: block; margin: auto; background: #111; }
+  #ui {
+    width: 800px; margin: 10px auto; display: flex; justify-content: space-between;
+  }
+  .player-info {
+    width: 48%;
+    background: #333;
+    padding: 10px;
+    border-radius: 8px;
+  }
+  .health-bar {
+    background: #555; border-radius: 4px; overflow: hidden; height: 18px; margin-bottom: 6px;
+  }
+  .health-bar-fill {
+    height: 100%; background: #4caf50; width: 100%;
+  }
+  .ammo {
+    font-weight: bold; font-size: 1.2em;
+  }
+  #message {
+    width: 800px; margin: 10px auto; text-align:center; font-size: 1.1em; min-height: 24px;
+    color:#f90;
+  }
+  button {
+    display: block;
+    margin: 10px auto;
+    font-size: 1.1em;
+    padding: 8px 16px;
+    border-radius: 8px;
+    background: #444;
+    color: #eee;
+    border: none;
+    cursor: pointer;
+  }
+  button:hover {
+    background: #666;
+  }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <div class="player-info" id="player1-info">
+    <h3>Player 1 (WASD + Space to shoot)</h3>
+    <div>Health:</div>
+    <div class="health-bar"><div id="p1-health" class="health-bar-fill"></div></div>
+    <div>Weapon: <span id="p1-weapon">Pistol</span></div>
+    <div>Ammo: <span id="p1-ammo" class="ammo">∞</span></div>
+    <div>Score: <span id="p1-score">0</span></div>
+  </div>
+  <div class="player-info" id="player2-info">
+    <h3>Player 2 (Arrow keys + Enter to shoot)</h3>
+    <div>Health:</div>
+    <div class="health-bar"><div id="p2-health" class="health-bar-fill"></div></div>
+    <div>Weapon: <span id="p2-weapon">Pistol</span></div>
+    <div>Ammo: <span id="p2-ammo" class="ammo">∞</span></div>
+    <div>Score: <span id="p2-score">0</span></div>
+  </div>
+</div>
+
+<div id="message"></div>
+<button id="restart-btn">Restart Game</button>
+
+<canvas id="game" width="800" height="600"></canvas>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width;
+  const H = canvas.height;
+
+  const messageEl = document.getElementById('message');
+  const restartBtn = document.getElementById('restart-btn');
+
+  // Player info DOM
+  const p1HealthFill = document.getElementById('p1-health');
+  const p2HealthFill = document.getElementById('p2-health');
+  const p1WeaponName = document.getElementById('p1-weapon');
+  const p2WeaponName = document.getElementById('p2-weapon');
+  const p1Ammo = document.getElementById('p1-ammo');
+  const p2Ammo = document.getElementById('p2-ammo');
+  const p1ScoreEl = document.getElementById('p1-score');
+  const p2ScoreEl = document.getElementById('p2-score');
+
+  // --- GAME CONSTANTS ---
+  const PLAYER_SIZE = 30;
+  const PLAYER_SPEED = 3.5;
+  const BULLET_SPEED = 8;
+  const BULLET_RADIUS = 5;
+  const PICKUP_SIZE = 20;
+
+  const WEAPONS = {
+    pistol: {
+      name: 'Pistol',
+      damage: 10,
+      fireRate: 400,
+      ammoCapacity: Infinity,
+      reloadTime: 0,
+      bulletSpeed: BULLET_SPEED,
+      bulletsPerShot: 1,
+      spread: 0,
+      color: '#f5f5dc',
+    },
+    shotgun: {
+      name: 'Shotgun',
+      damage: 8,
+      fireRate: 900,
+      ammoCapacity: 6,
+      reloadTime: 1500,
+      bulletSpeed: BULLET_SPEED - 2,
+      bulletsPerShot: 5,
+      spread: 0.4, // radians
+      color: '#d2691e',
+    },
+    rifle: {
+      name: 'Rifle',
+      damage: 7,
+      fireRate: 150,
+      ammoCapacity: 30,
+      reloadTime: 2000,
+      bulletSpeed: BULLET_SPEED + 3,
+      bulletsPerShot: 1,
+      spread: 0,
+      color: '#4682b4',
+    }
+  };
+
+  // Walls around arena (x,y,width,height)
+  const walls = [
+    {x:0, y:0, w: W, h: 10}, // top
+    {x:0, y:H-10, w: W, h: 10}, // bottom
+    {x:0, y:0, w: 10, h: H}, // left
+    {x:W-10, y:0, w: 10, h: H}, // right
+    // inner obstacles
+    {x: 250, y: 150, w: 300, h: 15},
+    {x: 250, y: 435, w: 300, h: 15},
+    {x: 100, y: 300, w: 15, h: 150},
+    {x: 685, y: 300, w: 15, h: 150},
+  ];
+
+  // --- HELPERS ---
+  function clamp(val, min, max){ return Math.min(max, Math.max(min,val)); }
+  function distance(x1,y1,x2,y2){ return Math.hypot(x2-x1,y2-y1); }
+  function rectsOverlap(r1, r2){
+    return !(r2.x > r1.x + r1.w || 
+             r2.x + r2.w < r1.x || 
+             r2.y > r1.y + r1.h ||
+             r2.y + r2.h < r1.y);
+  }
+
+  // --- CLASSES ---
+  class Player {
+    constructor(id, x, y, color, controls){
+      this.id = id;
+      this.x = x;
+      this.y = y;
+      this.w = PLAYER_SIZE;
+      this.h = PLAYER_SIZE;
+      this.color = color;
+      this.speed = PLAYER_SPEED;
+      this.health = 100;
+      this.maxHealth = 100;
+      this.score = 0;
+      this.controls = controls;
+      this.vx = 0;
+      this.vy = 0;
+      this.lastShot = 0;
+      this.weapon = WEAPONS.pistol;
+      this.ammo = this.weapon.ammoCapacity === Infinity ? Infinity : this.weapon.ammoCapacity;
+      this.reloadTimer = 0;
+      this.reloading = false;
+      this.dead = false;
+      this.respawnTime = 0;
+      this.direction = 0; // radians, shooting direction
+    }
+
+    reset(){
+      this.health = this.maxHealth;
+      this.dead = false;
+      this.respawnTime = 0;
+      this.score = 0;
+      this.weapon = WEAPONS.pistol;
+      this.ammo = this.weapon.ammoCapacity === Infinity ? Infinity : this.weapon.ammoCapacity;
+      this.reloadTimer = 0;
+      this.reloading = false;
+      this.x = this.id === 1 ? 100 : W-130;
+      this.y = H/2;
+      this.vx = 0;
+      this.vy = 0;
+    }
+
+    switchWeapon(newWeaponKey){
+      const newWeapon = WEAPONS[newWeaponKey];
+      if(!newWeapon) return;
+      this.weapon = newWeapon;
+      this.ammo = this.weapon.ammoCapacity === Infinity ? Infinity : this.weapon.ammoCapacity;
+      this.reloading = false;
+      this.reloadTimer = 0;
+    }
+
+    move(dirX, dirY){
+      if(this.dead) return;
+      this.vx = dirX * this.speed;
+      this.vy = dirY * this.speed;
+      this.x += this.vx;
+      this.y += this.vy;
+
+      // Clamp inside arena minus walls thickness
+      this.x = clamp(this.x, 10, W - 10 - this.w);
+      this.y = clamp(this.y, 10, H - 10 - this.h);
+
+      // Collide with walls (simple AABB)
+      for(const w of walls){
+        if(rectsOverlap({x:this.x, y:this.y, w:this.w, h:this.h}, w)){
+          // Push back by vx/vy
+          if(this.vx > 0) this.x = w.x - this.w;
+          else if(this.vx < 0) this.x = w.x + w.w;
+          if(this.vy > 0) this.y = w.y - this.h;
+          else if(this.vy < 0) this.y = w.y + w.h;
+        }
+      }
+    }
+
+    shoot(now, bullets){
+      if(this.dead || this.reloading) return;
+      if(now - this.lastShot < this.weapon.fireRate) return;
+      if(this.ammo === 0) return;
+
+      this.lastShot = now;
+
+      if(this.weapon.ammoCapacity !== Infinity){
+        this.ammo--;
+        if(this.ammo === 0){
+          this.reloadTimer = now;
+          this.reloading = true;
+        }
+      }
+
+      // Create bullets according to weapon
+      let baseAngle = this.direction;
+      const bulletsFired = [];
+      for(let i=0; i<this.weapon.bulletsPerShot; i++){
+        let spread = (Math.random() - 0.5) * this.weapon.spread;
+        let angle = baseAngle + spread;
+        let bx = this.x + this.w/2 + Math.cos(angle) * (this.w/2 + BULLET_RADIUS);
+        let by = this.y + this.h/2 + Math.sin(angle) * (this.h/2 + BULLET_RADIUS);
+        bulletsFired.push(new Bullet(this.id, bx, by, angle, this.weapon.bulletSpeed, this.weapon.damage, this.weapon.color));
+      }
+      bullets.push(...bulletsFired);
+    }
+
+    reload(now){
+      if(!this.reloading) return;
+      if(now - this.reloadTimer > this.weapon.reloadTime){
+        this.ammo = this.weapon.ammoCapacity;
+        this.reloading = false;
+      }
+    }
+
+    takeDamage(amount){
+      if(this.dead) return;
+      this.health -= amount;
+      if(this.health <= 0){
+        this.health = 0;
+        this.dead = true;
+        this.respawnTime = performance.now() + 3000; // 3 sec respawn
+      }
+    }
+
+    respawn(now){
+      if(!this.dead) return;
+      if(now >= this.respawnTime){
+        this.health = this.maxHealth;
+        this.dead = false;
+        // Reset position
+        this.x = this.id === 1 ? 100 : W - 130;
+        this.y = H / 2;
+        this.ammo = this.weapon.ammoCapacity === Infinity ? Infinity : this.weapon.ammoCapacity;
+        this.reloading = false;
+      }
+    }
+
+    draw(ctx){
+      ctx.fillStyle = this.color;
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+
+      if(this.dead){
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.font = 'bold 16px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('DEAD', this.x + this.w/2, this.y + this.h/2 + 6);
+      }
+    }
+  }
+
+  class Bullet {
+    constructor(ownerId, x, y, angle, speed, damage, color){
+      this.ownerId = ownerId;
+      this.x = x;
+      this.y = y;
+      this.vx = Math.cos(angle) * speed;
+      this.vy = Math.sin(angle) * speed;
+      this.damage = damage;
+      this.radius = BULLET_RADIUS;
+      this.color = color;
+      this.dead = false;
+    }
+
+    update(){
+      if(this.dead) return;
+      this.x += this.vx;
+      this.y += this.vy;
+
+      // Out of bounds
+      if(this.x < 0 || this.x > W || this.y < 0 || this.y > H){
+        this.dead = true;
+      }
+
+      // Collide with walls
+      for(const w of walls){
+        if(this.x > w.x && this.x < w.x + w.w && this.y > w.y && this.y < w.y + w.h){
+          this.dead = true;
+          break;
+        }
+      }
+    }
+
+    draw(ctx){
+      if(this.dead) return;
+      ctx.beginPath();
+      ctx.fillStyle = this.color;
+      ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  class Pickup {
+    constructor(type, x, y){
+      this.type = type; // 'health', 'ammo', or weapon key like 'shotgun'
+      this.x = x;
+      this.y = y;
+      this.w = PICKUP_SIZE;
+      this.h = PICKUP_SIZE;
+      this.color = this.getColorByType(type);
+      this.respawnTimer = 0;
+      this.active = true;
+    }
+
+    getColorByType(type){
+      switch(type){
+        case 'health': return '#4caf50';
+        case 'ammo': return '#2196f3';
+        case 'shotgun': return '#d2691e';
+        case 'rifle': return '#4682b4';
+        default: return '#ccc';
+      }
+    }
+
+    draw(ctx){
+      if(!this.active) return;
+      ctx.fillStyle = this.color;
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+      ctx.fillStyle = '#000';
+      ctx.font = 'bold 16px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      let label = '';
+      if(this.type === 'health') label = 'H';
+      else if(this.type === 'ammo') label = 'A';
+      else label = this.type[0].toUpperCase();
+      ctx.fillText(label, this.x + this.w/2, this.y + this.h/2);
+    }
+  }
+
+  // --- GAME STATE ---
+  const players = [
+    new Player(1, 100, H/2, '#ff5555', {
+      left: false, right: false, up: false, down: false, shoot: false,
+      keys: {left: 'KeyA', right: 'KeyD', up: 'KeyW', down: 'KeyS', shoot: 'Space'}
+    }),
+    new Player(2, W - 130, H/2, '#5599ff', {
+      left: false, right: false, up: false, down: false, shoot: false,
+      keys: {left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown', shoot: 'Enter'}
+    }),
+  ];
+
+  // Bullets in play
+  const bullets = [];
+
+  // Pickups
+  let pickups = [];
+
+  // Spawn pickups randomly
+  function spawnPickup(){
+    const types = ['health', 'ammo', 'shotgun', 'rifle'];
+    const type = types[Math.floor(Math.random()*types.length)];
+
+    // Random spot not inside wall (retry max 10 times)
+    let x, y, tries=0;
+    do {
+      x = 20 + Math.random()*(W - 40);
+      y = 20 + Math.random()*(H - 40);
+      const pickupRect = {x,y,w:PICKUP_SIZE,h:PICKUP_SIZE};
+      let colliding = false;
+      for(const w of walls){
+        if(rectsOverlap(pickupRect, w)){
+          colliding = true;
+          break;
+        }
+      }
+      tries++;
+      if(!colliding) break;
+    } while(tries < 10);
+
+    pickups.push(new Pickup(type, x, y));
+  }
+
+  // Spawn some pickups at start
+  for(let i=0; i<6; i++) spawnPickup();
+
+  // Input Handling
+  const keysPressed = {};
+  window.addEventListener('keydown', e => {
+    keysPressed[e.code] = true;
+    for(const p of players){
+      if(e.code === p.controls.keys.left) p.controls.left = true;
+      if(e.code === p.controls.keys.right) p.controls.right = true;
+      if(e.code === p.controls.keys.up) p.controls.up = true;
+      if(e.code === p.controls.keys.down) p.controls.down = true;
+      if(e.code === p.controls.keys.shoot) p.controls.shoot = true;
+    }
+  });
+  window.addEventListener('keyup', e => {
+    keysPressed[e.code] = false;
+    for(const p of players){
+      if(e.code === p.controls.keys.left) p.controls.left = false;
+      if(e.code === p.controls.keys.right) p.controls.right = false;
+      if(e.code === p.controls.keys.up) p.controls.up = false;
+      if(e.code === p.controls.keys.down) p.controls.down = false;
+      if(e.code === p.controls.keys.shoot) p.controls.shoot = false;
+    }
+  });
+
+  // Update function
+  function update(now){
+    // Update players
+    for(const p of players){
+      if(p.dead) {
+        p.respawn(now);
+        continue;
+      }
+      // Movement vector
+      let dx = 0, dy = 0;
+      if(p.controls.left) dx -= 1;
+      if(p.controls.right) dx += 1;
+      if(p.controls.up) dy -= 1;
+      if(p.controls.down) dy += 1;
+
+      // Normalize diagonal
+      if(dx !== 0 && dy !== 0){
+        dx *= Math.SQRT1_2;
+        dy *= Math.SQRT1_2;
+      }
+
+      p.move(dx, dy);
+
+      // Aim direction = towards mouse or based on last move
+      // Since no mouse for 2p, use last movement direction or fixed forward:
+      if(dx !== 0 || dy !== 0){
+        p.direction = Math.atan2(dy, dx);
+      }
+
+      // Shoot bullets
+      if(p.controls.shoot) p.shoot(now, bullets);
+      p.reload(now);
+    }
+
+    // Update bullets
+    for(const b of bullets){
+      b.update();
+
+      if(b.dead) continue;
+
+      // Check collision with players except owner
+      for(const p of players){
+        if(p.id === b.ownerId) continue;
+        if(p.dead) continue;
+        // Circle to rect collision
+        if(b.x > p.x && b.x < p.x + p.w && b.y > p.y && b.y < p.y + p.h){
+          p.takeDamage(b.damage);
+          b.dead = true;
+          if(p.health <= 0){
+            // Add score to shooter
+            const shooter = players.find(pl => pl.id === b.ownerId);
+            if(shooter){
+              shooter.score++;
+              showMessage(`Player ${shooter.id} eliminated Player ${p.id}!`);
+            }
+          }
+        }
+      }
+    }
+
+    // Remove dead bullets
+    for(let i = bullets.length - 1; i >= 0; i--){
+      if(bullets[i].dead) bullets.splice(i,1);
+    }
+
+    // Pickup collection
+    for(const p of players){
+      if(p.dead) continue;
+      for(const pickup of pickups){
+        if(!pickup.active) continue;
+        if(p.x + p.w > pickup.x && p.x < pickup.x + pickup.w &&
+           p.y + p.h > pickup.y && p.y < pickup.y + pickup.h){
+          // Apply pickup effect
+          if(pickup.type === 'health'){
+            p.health += 30;
+            if(p.health > p.maxHealth) p.health = p.maxHealth;
+            showMessage(`Player ${p.id} picked up Health!`);
+          } else if(pickup.type === 'ammo'){
+            if(p.weapon.ammoCapacity !== Infinity){
+              p.ammo += 10;
+              if(p.ammo > p.weapon.ammoCapacity) p.ammo = p.weapon.ammoCapacity;
+              showMessage(`Player ${p.id} picked up Ammo!`);
+            }
+          } else { 
+            // weapon pickup
+            if(p.weapon.name.toLowerCase() !== pickup.type){
+              p.switchWeapon(pickup.type);
+              showMessage(`Player ${p.id} picked up ${p.weapon.name}!`);
+            } else {
+              // If already has weapon, just refill ammo
+              if(p.weapon.ammoCapacity !== Infinity){
+                p.ammo = p.weapon.ammoCapacity;
+                showMessage(`Player ${p.id} refilled ${p.weapon.name} ammo!`);
+              }
+            }
+          }
+          pickup.active = false;
+          pickup.respawnTimer = now + 10000; // respawn in 10 seconds
+        }
+      }
+    }
+
+    // Respawn pickups
+    for(const pickup of pickups){
+      if(!pickup.active && now >= pickup.respawnTimer){
+        // respawn at random spot again
+        let x, y, tries=0;
+        do {
+          x = 20 + Math.random()*(W - 40);
+          y = 20 + Math.random()*(H - 40);
+          const pickupRect = {x,y,w:PICKUP_SIZE,h:PICKUP_SIZE};
+          let colliding = false;
+          for(const w of walls){
+            if(rectsOverlap(pickupRect, w)){
+              colliding = true;
+              break;
+            }
+          }
+          tries++;
+          if(!colliding) break;
+        } while(tries < 10);
+        pickup.x = x;
+        pickup.y = y;
+        pickup.active = true;
+      }
+    }
+
+    updateUI();
+
+  }
+
+  function updateUI(){
+    // Player 1
+    p1HealthFill.style.width = players[0].health + '%';
+    p1HealthFill.style.backgroundColor = `hsl(${players[0].health * 1.2}, 70%, 50%)`;
+    p1WeaponName.textContent = players[0].weapon.name;
+    p1Ammo.textContent = players[0].ammo === Infinity ? '∞' : players[0].ammo;
+    p1ScoreEl.textContent = players[0].score;
+
+    // Player 2
+    p2HealthFill.style.width = players[1].health + '%';
+    p2HealthFill.style.backgroundColor = `hsl(${players[1].health * 1.2}, 70%, 50%)`;
+    p2WeaponName.textContent = players[1].weapon.name;
+    p2Ammo.textContent = players[1].ammo === Infinity ? '∞' : players[1].ammo;
+    p2ScoreEl.textContent = players[1].score;
+  }
+
+  // Draw function
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+
+    // Draw walls
+    ctx.fillStyle = '#444';
+    for(const w of walls){
+      ctx.fillRect(w.x, w.y, w.w, w.h);
+    }
+
+    // Draw pickups
+    for(const p of pickups) p.draw(ctx);
+
+    // Draw bullets
+    for(const b of bullets) b.draw(ctx);
+
+    // Draw players
+    for(const p of players) p.draw(ctx);
+  }
+
+  // Show temporary message
+  let messageTimeout = null;
+  function showMessage(text){
+    messageEl.textContent = text;
+    if(messageTimeout) clearTimeout(messageTimeout);
+    messageTimeout = setTimeout(() => {
+      messageEl.textContent = '';
+    }, 2500);
+  }
+
+  // Main loop
+  let lastTime = performance.now();
+  function gameLoop(now=performance.now()){
+    const delta = now - lastTime;
+    lastTime = now;
+
+    update(now);
+    draw();
+
+    requestAnimationFrame(gameLoop);
+  }
+
+  // Restart game
+  function restartGame(){
+    for(const p of players) p.reset();
+    bullets.length = 0;
+    pickups.length = 0;
+    for(let i=0; i<6; i++) spawnPickup();
+    showMessage('Game restarted!');
+  }
+
+  restartBtn.addEventListener('click', restartGame);
+
+  restartGame();
+  gameLoop();
+
+})();
+</script>
+</body>
+</html>
